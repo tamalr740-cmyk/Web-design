@@ -22,30 +22,40 @@ const core=new THREE.Mesh(
 core.position.y=.6;jelly.add(core);
 const hoop=new THREE.Mesh(new THREE.TorusGeometry(1.45,.07,10,64),mat(0x0e3a3d,{metalness:.6}));
 hoop.rotation.x=Math.PI/2;jelly.add(hoop);
+
 const N=22,link=new THREE.SphereGeometry(1,12,8);
-const arms=new THREE.InstancedMesh(link,mat(0xffffff,{emissive:0x1b6b66,emissiveIntensity:.25}),8*N);
+const armMat=mat(0xffffff,{emissive:0x36e2d6,emissiveIntensity:.45,roughness:.2});
+const arms=new THREE.InstancedMesh(link,armMat,8*N);
 arms.frustumCulled=false;jelly.add(arms);
+
 const d=new THREE.Object3D();
 let target=0,open=0,time=0,last=0,coreReact=0,coreClick=0;
 const btn=document.getElementById('open');
 btn.onclick=()=>{target=1-target;btn.textContent=target?'Put it back':'Take it apart';btn.setAttribute('aria-pressed',!!target)};
 
-// Cursor -> 3D point for nearest-arm hover bending + glow/click pulse
 const pointer=new THREE.Vector2(-99,-99);
 const raycaster=new THREE.Raycaster();
 const hitPlane=new THREE.Plane(new THREE.Vector3(0,0,1),0);
+const camDir=new THREE.Vector3();
+const jellyPos=new THREE.Vector3();
 const cursor3D=new THREE.Vector3();
 const localCursor=new THREE.Vector3();
 let hasCursor=false,hoveredArm=-1;
+
 const armBend=new Float32Array(8);
-const armTargetAngle=new Float32Array(8);
 const armGlow=new Float32Array(8);
 const armPulse=new Float32Array(8);
+const armTargetAngle=new Float32Array(8);
+const armPullY=new Float32Array(8);
 
-const baseCol=new THREE.Color(0xf6f8f7);
-const hoverCol=new THREE.Color(0x7ef9ee);
+const baseCol=new THREE.Color(0xdffaf7);
+const hoverCol=new THREE.Color(0x5efcf0);
 const clickCol=new THREE.Color(0xff7a59);
 const tmpCol=new THREE.Color();
+
+// Initialize instance colors once so setColorAt always blends cleanly
+for(let i=0;i<8*N;i++)arms.setColorAt(i,baseCol);
+if(arms.instanceColor)arms.instanceColor.needsUpdate=true;
 
 addEventListener('pointermove',e=>{
   const rect=c.getBoundingClientRect();
@@ -70,80 +80,105 @@ function size(){
   cam.updateProjectionMatrix();
 }
 addEventListener('resize',size);size();
+
 const still=matchMedia('(prefers-reduced-motion: reduce)').matches;
 r.setAnimationLoop(now=>{
   const dt=Math.min(.05,(now-last)/1000);last=now;
   if(!still)time+=dt;
   open+=(target-open)*.06;
+
   const pulse=Math.sin(time*2.4);
   jelly.position.y=.8+Math.sin(time*.9)*.18;
   jelly.rotation.y=time*.15;
   jelly.updateMatrixWorld();
 
   hoveredArm=-1;
+  const influence=new Float32Array(8);
+
   if(hasCursor){
-    hitPlane.normal.copy(cam.getWorldDirection(new THREE.Vector3())).negate();
-    hitPlane.constant=-hitPlane.normal.dot(jelly.getWorldPosition(new THREE.Vector3()));
+    cam.getWorldDirection(camDir).negate();
+    jelly.getWorldPosition(jellyPos);
+    hitPlane.setFromNormalAndCoplanarPoint(camDir,jellyPos);
     raycaster.setFromCamera(pointer,cam);
+
     if(raycaster.ray.intersectPlane(hitPlane,cursor3D)){
       localCursor.copy(cursor3D);
       jelly.worldToLocal(localCursor);
-      let bestDist=1.65;
+
+      let bestDist=2.4;
+      const cursorAngle=Math.atan2(localCursor.z,localCursor.x);
+
       for(let a=0;a<8;a++){
         const baseAng=a*Math.PI/4;
-        const tipX=Math.cos(baseAng)*1.45;
-        const tipZ=Math.sin(baseAng)*1.45;
-        const dx=localCursor.x-tipX;
-        const dy=localCursor.y+1.8;
-        const dz=localCursor.z-tipZ;
-        const dist=Math.hypot(dx,dy*.45,dz);
+        const midY=-1.9;
+        const radMid=1.35+open*.45;
+        const legX=Math.cos(baseAng)*radMid;
+        const legZ=Math.sin(baseAng)*radMid;
+
+        const dist=Math.hypot(localCursor.x-legX,(localCursor.y-midY)*.45,localCursor.z-legZ);
+        const falloff=Math.max(0,1-dist/2.8);
+        influence[a]=falloff*falloff;
+
+        if(influence[a]>.05){
+          armTargetAngle[a]=cursorAngle;
+          armPullY[a]=THREE.MathUtils.clamp((localCursor.y-midY)*.22,-.55,.65);
+        }
         if(dist<bestDist){
           bestDist=dist;
           hoveredArm=a;
-          armTargetAngle[a]=Math.atan2(localCursor.z,localCursor.x);
         }
       }
     }
   }
 
-  petals.forEach(p=>{p.position.copy(p.userData.dir).multiplyScalar(open*.9);p.scale.set(1+pulse*.03,1-pulse*.04,1+pulse*.03)});
+  petals.forEach(p=>{
+    p.position.copy(p.userData.dir).multiplyScalar(open*.9);
+    p.scale.set(1+pulse*.03,1-pulse*.04,1+pulse*.03);
+  });
+
   coreClick=Math.max(0,coreClick-dt*1.5);
-  const reactGoal=Math.max(hoveredArm!==-1?.65:0,coreClick);
+  const maxInf=Math.max(...influence);
+  const reactGoal=Math.max(maxInf*.85,coreClick);
   coreReact+=(reactGoal-coreReact)*.14;
   core.position.y=.6+open*1.4;
   core.rotation.y+=dt*(.9+coreReact*3.6);
   core.rotation.x=Math.sin(time*1.6)*.2+coreReact*.35;
   core.scale.setScalar(1+coreReact*.14);
   core.material.emissiveIntensity=.15+coreReact*1.2;
+
+  let maxGlow=0;
   for(let a=0;a<8;a++){
-    const goal=hoveredArm===a?1:0;
-    armBend[a]+=(goal-armBend[a])*.14;
-    armGlow[a]+=(goal-armGlow[a])*.16;
+    const goal=influence[a];
+    armBend[a]+=(goal-armBend[a])*.18;
+    armGlow[a]+=(goal-armGlow[a])*.2;
     armPulse[a]=Math.max(0,armPulse[a]-dt*1.6);
+    maxGlow=Math.max(maxGlow,armGlow[a],armPulse[a]);
 
     const baseAng=a*Math.PI/4;
     let diff=armTargetAngle[a]-baseAng;
     diff=Math.atan2(Math.sin(diff),Math.cos(diff));
-    const ang=baseAng+diff*armBend[a]*.45;
+    const ang=baseAng+diff*armBend[a]*.65;
 
     for(let i=0;i<N;i++){
       const u=i/N;
-      const pull=armBend[a]*u*u;
-      const rad=(1.15+Math.sin(u*4-time*2+a)*.25*u+open*(.4+u))*(1+pull*.35);
-      const y=-i*(.17+open*.04)-.15+pull*.45;
-      const glowScale=1+(armGlow[a]*.16+armPulse[a]*.32)*(1-u*.4);
+      const bendCurve=armBend[a]*Math.pow(u,1.35);
+      const rad=(1.15+Math.sin(u*4-time*2+a)*.25*u+open*(.4+u))*(1+bendCurve*.42);
+      const y=-i*(.17+open*.04)-.15+bendCurve*(.55+armPullY[a]);
+      const glowScale=1+(armGlow[a]*.22+armPulse[a]*.35)*(1-u*.35);
+
       d.position.set(Math.cos(ang)*rad,y,Math.sin(ang)*rad);
-      d.scale.setScalar(.14*(1-u*.7)*(1+armBend[a]*u*.2)*glowScale);
+      d.scale.setScalar(.14*(1-u*.7)*(1+bendCurve*.25)*glowScale);
       d.updateMatrix();
       arms.setMatrixAt(a*N+i,d.matrix);
 
-      // Tip-biased smooth glow + click coral flash
-      const tipWeight=.35+u*.65;
-      tmpCol.copy(baseCol).lerp(hoverCol,Math.min(1,armGlow[a]*tipWeight*.85));
-      if(armPulse[a]>0)tmpCol.lerp(clickCol,armPulse[a]*tipWeight*.9);
+      const tipWeight=.3+u*.7;
+      tmpCol.copy(baseCol).lerp(hoverCol,Math.min(1,armGlow[a]*tipWeight*1.15));
+      if(armPulse[a]>0)tmpCol.lerp(clickCol,armPulse[a]*tipWeight*.95);
       arms.setColorAt(a*N+i,tmpCol);
     }
   }
+
+  armMat.emissiveIntensity=.45+maxGlow*1.1;
   arms.instanceMatrix.needsUpdate=true;
   if(arms.instanceColor)arms.instanceColor.needsUpdate=true;
   r.render(scene,cam);
